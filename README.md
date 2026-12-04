@@ -213,3 +213,23 @@ quantum-battery-lab/
 ---
 
 MIT © 2026 Darion Kellar · QuantumBattery-Lab — educational simulation only 🔋
+
+## Gemini live door — key-gated
+
+The Gemini Carbon 4 DECIDER seat now carries a live provider door:
+`gemini_generate()` in `main.py` makes a real `generateContent` call to
+`https://generativelanguage.googleapis.com/v1beta` (model
+`gemini-2.5-flash`, override with `GEMINI_MODEL`) using only the Python
+standard library. The key is read from the `GEMINI_API_KEY` environment
+variable (a repo secret on GitHub) at call time only — its value is
+never stored, printed or logged; receipts carry hashes only. With no
+key the door is OFF and makes zero network attempts. The decider runs
+first and stays deterministic and offline; a live reply can only
+tighten its verdict, never loosen it, and can never override a HOLD.
+Status: **live-capable, key-gated / NOT verified-live** — the parser is
+tested with mocked responses only.
+
+```bash
+python main.py gemini            # door status
+python main.py gemini "prompt"   # one live call (needs GEMINI_API_KEY)
+```

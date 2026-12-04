@@ -96,10 +96,94 @@ def test_claude_seat(): assert qb.claude_advisor()["can_override_hold"] is False
 def test_flow_seat():
     f = qb.google_flow_plan(); assert f["rendered"] is False and f["live"] == 0
 def test_checks_all_pass():
-    checks = qb.run_checks(); assert all(ok for _, ok in checks) and len(checks) == 48
+    checks = qb.run_checks(); assert all(ok for _, ok in checks) and len(checks) == 52
 def test_determinism():
     import io, contextlib
     a, b = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(a): qb.demo()
     with contextlib.redirect_stdout(b): qb.demo()
     assert a.getvalue() == b.getvalue()
+
+
+# --- Gemini live door (key-gated; MOCKED transport only) ---
+import hashlib as _hl
+import json as _js
+
+
+class _GemResp:
+    """MOCKED urllib response - a test double, never a real reply."""
+
+    def __init__(self, payload):
+        self._b = _js.dumps(payload).encode()
+
+    def read(self):
+        return self._b
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def test_gemini_door_no_key_off_zero_network():
+    def boom(req, timeout=None):
+        raise AssertionError("network attempted with no key")
+    out = qb.gemini_generate("probe", env={}, opener=boom)
+    assert out["state"] == "OFF" and out["network_attempts"] == 0
+    assert out["live_call_made"] is False and out["text"] is None
+    assert qb.gemini_status({})["key_present"] is False
+    assert qb.gemini_status({})["verified_live"] is False
+    assert qb.gemini_status({})["status"] == "live-capable, key-gated"
+
+
+def test_gemini_door_no_key_urlopen_raise():
+    saved = qb.urllib.request.urlopen
+
+    def boom(*a, **k):
+        raise AssertionError("urlopen called with no key")
+    qb.urllib.request.urlopen = boom
+    try:
+        out = qb.gemini_generate("probe", env={})
+    finally:
+        qb.urllib.request.urlopen = saved
+    assert out["state"] == "OFF" and out["network_attempts"] == 0
+
+
+def test_gemini_door_mocked_response_hashes_only():
+    seen = {}
+
+    def fake(req, timeout=None):
+        seen["url"] = req.full_url
+        return _GemResp({"candidates": [{"content": {"parts": [
+            {"text": "mocked gemini reply"}]}}]})
+    out = qb.gemini_generate(
+        "probe prompt",
+        env={"GEMINI_API_KEY": "probe-dummy-not-a-real-key"},
+        opener=fake)
+    assert out["state"] == "LIVE_RESPONSE"
+    assert out["text"] == "mocked gemini reply"
+    assert out["response_sha256"] == _hl.sha256(
+        b"mocked gemini reply").hexdigest()
+    assert out["request_sha256"] == _hl.sha256(b"probe prompt").hexdigest()
+    assert "probe-dummy-not-a-real-key" not in _js.dumps(out)
+    assert ":generateContent" in seen["url"]
+    assert "/models/gemini-2.5-flash" in seen["url"]
+
+
+def test_gemini_door_error_reported_never_faked():
+    def fail(req, timeout=None):
+        raise OSError("simulated network failure")
+    out = qb.gemini_generate(
+        "probe prompt",
+        env={"GEMINI_API_KEY": "probe-dummy-not-a-real-key"},
+        opener=fail)
+    assert out["state"] == "ERROR" and out["text"] is None
+    assert out["live_call_made"] is False
+
+
+def test_gemini_door_wired_into_decider():
+    d = qb.carbon4_decide()
+    assert d["live_provider"]["provider"] == "google-gemini"
+    assert d["live_provider"]["status"] == "live-capable, key-gated"
+    assert d["live_provider"]["verified_live"] is False

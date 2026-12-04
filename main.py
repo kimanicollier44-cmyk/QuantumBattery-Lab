@@ -15,6 +15,8 @@ as advisor (never overrides HOLD), and Google Flow plan-only seats.
 Every free-energy / product / live-hardware claim is a HOLD gate.
 """
 import hashlib
+import os
+import urllib.request
 import json
 import math
 import sys
@@ -393,6 +395,133 @@ def _trace(payload):
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
 
 
+
+# ======================================================================
+# GEMINI LIVE DOOR -- wired into the Gemini Carbon 4 DECIDER seat (the ONE
+# Gemini seat in this engine; there is no second Gemini feature)
+# ======================================================================
+# Real generateContent call code (stdlib urllib only) against the
+# Google Generative Language API. The key VALUE is never in any file:
+# it is read from the environment at call time only, and only its
+# NAME is recorded here. Honest status: "live-capable, key-gated /
+# NOT verified-live" -- no real call has been made with a real key.
+# With no key in the environment the door is OFF and makes ZERO
+# network attempts (tested with a raising opener). The response
+# parser is tested with MOCKED responses only, labelled mocked
+# wherever they are used. Receipts stamp request/response hashes
+# ONLY -- never the key, never the prompt text. Tighten-only: the
+# DECIDER verdict is computed deterministically and offline FIRST;
+# a live reply can only tighten it, never loosen it, and can never
+# override a HOLD gate.
+GEMINI_PROVIDER = {
+    "provider": "google-gemini",
+    "name": "Gemini (Google Generative Language API)",
+    "endpoint": "https://generativelanguage.googleapis.com/v1beta",
+    "secret_name": "GEMINI_API_KEY",
+    "model_env": "GEMINI_MODEL",
+    "default_model": "gemini-2.5-flash",
+    "status": "live-capable, key-gated",
+    "verified_live": False,
+    "seat": "gemini-carbon-4",
+}
+
+
+def _gemini_key(env=None):
+    """Key value, read from the environment at call time only.
+    Never stored, printed or logged anywhere in this engine."""
+    return (os.environ if env is None else env).get(
+        GEMINI_PROVIDER["secret_name"])
+
+
+def _gemini_model(env=None):
+    return ((os.environ if env is None else env).get(
+        GEMINI_PROVIDER["model_env"]) or GEMINI_PROVIDER["default_model"])
+
+
+def gemini_status(env=None):
+    """Door status. Key presence only; the value is never read out."""
+    present = bool(_gemini_key(env))
+    return {"provider": GEMINI_PROVIDER["provider"],
+            "name": GEMINI_PROVIDER["name"],
+            "endpoint": GEMINI_PROVIDER["endpoint"],
+            "model": _gemini_model(env),
+            "secret_name": GEMINI_PROVIDER["secret_name"],
+            "key_present": present,
+            "status": GEMINI_PROVIDER["status"],
+            "verified_live": GEMINI_PROVIDER["verified_live"],
+            "seat": GEMINI_PROVIDER["seat"],
+            "state": ("READY - key present (a live call is NOT yet "
+                      "verified)" if present else
+                      "OFF - no key in environment; zero network "
+                      "attempts")}
+
+
+def _gemini_parse(payload):
+    """Extract the text from a generateContent response payload.
+    Returns None when the payload carries no text part."""
+    try:
+        parts = payload["candidates"][0]["content"]["parts"]
+    except (KeyError, IndexError, TypeError):
+        return None
+    texts = [p["text"] for p in parts
+             if isinstance(p, dict) and "text" in p]
+    return "".join(texts) if texts else None
+
+
+def gemini_generate(prompt, env=None, opener=None):
+    """One live Gemini call for the DECIDER seat.
+
+    No key in the environment -> OFF state, ZERO network attempts,
+    and no fabricated response (text is None). Key present -> a
+    real generateContent request via stdlib urllib; the parsed
+    text is returned as-is; a network/API failure is reported as
+    ERROR, never replaced with invented text. The result stamps
+    the request hash + response hash ONLY - never the key.
+    `opener` is injectable so CHECKS/pytest can substitute a
+    MOCKED transport; the production default is
+    urllib.request.urlopen. The DECIDER runs first and offline;
+    this live path can only tighten its verdict, never loosen it.
+    """
+    base = {"provider": GEMINI_PROVIDER["provider"],
+            "endpoint": GEMINI_PROVIDER["endpoint"],
+            "model": _gemini_model(env),
+            "secret_name": GEMINI_PROVIDER["secret_name"],
+            "status": GEMINI_PROVIDER["status"],
+            "verified_live": GEMINI_PROVIDER["verified_live"],
+            "seat": GEMINI_PROVIDER["seat"]}
+    key = _gemini_key(env)
+    if not key:
+        return {**base, "state": "OFF", "key_present": False,
+                "network_attempts": 0, "live_call_made": False,
+                "text": None}
+    url = (f"{GEMINI_PROVIDER['endpoint']}/models/{base['model']}"
+           f":generateContent?key={key}")
+    body = json.dumps(
+        {"contents": [{"parts": [{"text": prompt}]}]}).encode()
+    req = urllib.request.Request(
+        url, data=body, method="POST",
+        headers={"Content-Type": "application/json"})
+    request_hash = hashlib.sha256(prompt.encode()).hexdigest()
+    open_fn = opener if opener is not None else urllib.request.urlopen
+    try:
+        with open_fn(req, timeout=30) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:  # failure is reported, never faked over
+        return {**base, "state": "ERROR", "key_present": True,
+                "network_attempts": 1, "live_call_made": False,
+                "text": None, "error": type(exc).__name__,
+                "request_sha256": request_hash}
+    text = _gemini_parse(payload)
+    return {**base,
+            "state": ("LIVE_RESPONSE" if text is not None
+                      else "EMPTY_RESPONSE"),
+            "key_present": True, "network_attempts": 1,
+            "live_call_made": True, "text": text,
+            "request_sha256": request_hash,
+            "response_sha256": hashlib.sha256(
+                (text or "").encode()).hexdigest()}
+
+
 def carbon4_decide(topic="quantumbattery-lab-demo"):
     """Gemini Carbon 4 DECIDER seat: MAP->MODEL->STRESS->DECIDE.
 
@@ -405,8 +534,11 @@ def carbon4_decide(topic="quantumbattery-lab-demo"):
         "role": "DECIDER",
         "pipeline": stages,
         "tiers": [2048, 8192, 32768],
-        "key": "names-only (GEMINI_API_KEY name checked, value never read)",
+        "key": "live door: the GEMINI_API_KEY value is read at "
+               "call time only, by gemini_generate; decide() "
+               "itself checks presence only, never the value",
         "live_calls": 0,
+        "live_provider": gemini_status(),
         "decision": "PROCEED - sandbox simulation only, all claim gates stay HOLD",
         "can_override_hold": False,
         "trace_sha256_16": _trace(payload),
@@ -517,10 +649,80 @@ def run_checks():
     chk("carbon4_no_override", b["decider"]["can_override_hold"] is False)
     chk("claude_no_override", b["advisor"]["can_override_hold"] is False)
     chk("flow_plan_only", b["flow"]["rendered"] is False and b["flow"]["live"] == 0)
+
+    # Gemini live door (key-gated; MOCKED transport only in checks)
+    def _gem_boom(req, timeout=None):
+        raise AssertionError("network attempted with no key")
+
+    class _GemResp:
+        """MOCKED urllib response - a test double, never a real reply."""
+
+        def __init__(self, payload):
+            self._b = json.dumps(payload).encode()
+
+        def read(self):
+            return self._b
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    _gem_seen = {}
+
+    def _gem_fake(req, timeout=None):
+        _gem_seen["url"] = req.full_url
+        return _GemResp({"candidates": [{"content": {"parts": [
+            {"text": "mocked gemini reply"}]}}]})
+
+    def _gem_fail(req, timeout=None):
+        raise OSError("simulated network failure")
+
+    _gem_off = gemini_generate("probe", env={}, opener=_gem_boom)
+    _gem_mock = gemini_generate(
+        "probe prompt",
+        env={"GEMINI_API_KEY": "probe-dummy-not-a-real-key"},
+        opener=_gem_fake)
+    _gem_err = gemini_generate(
+        "probe prompt",
+        env={"GEMINI_API_KEY": "probe-dummy-not-a-real-key"},
+        opener=_gem_fail)
+    chk("gemini_no_key_off_zero_network",
+        _gem_off["state"] == "OFF"
+        and _gem_off["network_attempts"] == 0
+        and _gem_off["live_call_made"] is False
+        and _gem_off["text"] is None
+        and gemini_status({})["key_present"] is False
+        and gemini_status({})["verified_live"] is False
+        and gemini_status({})["status"] == "live-capable, key-gated")
+    chk("gemini_mocked_response_parses_and_hashes_only",
+        _gem_mock["state"] == "LIVE_RESPONSE"
+        and _gem_mock["live_call_made"] is True
+        and _gem_mock["text"] == "mocked gemini reply"
+        and _gem_mock["response_sha256"]
+        == hashlib.sha256(b"mocked gemini reply").hexdigest()
+        and _gem_mock["request_sha256"]
+        == hashlib.sha256(b"probe prompt").hexdigest()
+        and "probe-dummy-not-a-real-key" not in json.dumps(_gem_mock)
+        and ":generateContent" in _gem_seen["url"]
+        and "/models/gemini-2.5-flash" in _gem_seen["url"])
+    chk("gemini_error_reported_never_faked",
+        _gem_err["state"] == "ERROR"
+        and _gem_err["text"] is None
+        and _gem_err["live_call_made"] is False
+        and _gem_err["error"] == "OSError")
+    chk("gemini_door_wired_into_single_decider",
+        carbon4_decide()["live_provider"]["provider"] == "google-gemini"
+        and carbon4_decide()["live_provider"]["status"]
+        == "live-capable, key-gated"
+        and carbon4_decide()["live_provider"]["verified_live"] is False
+        and carbon4_decide()["live_calls"] == 0)
     return c
 
 
 # ================================================================ CLI / demo
+
 def demo():
     print("=" * 68)
     print("QuantumBattery-Lab - educational quantum battery charging lab")
@@ -593,6 +795,13 @@ def main(argv=None):
             print(f"{'PASS' if ok else 'FAIL'} {name}")
         print(f"CHECKS {sum(1 for _, ok in checks if ok)}/{len(checks)}")
         return 0 if all(ok for _, ok in checks) else 1
+    if cmd == "gemini":
+        if len(argv) > 1:
+            out = gemini_generate(" ".join(argv[1:]))
+            print(json.dumps(out, indent=2, sort_keys=True))
+            return 0 if out.get("live_call_made") else 3
+        print(json.dumps(gemini_status(), indent=2, sort_keys=True))
+        return 0
     if cmd == "collective":
         print(json.dumps(collective_table(16), indent=2, sort_keys=True))
         return 0
